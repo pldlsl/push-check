@@ -1,0 +1,402 @@
+# -*- coding: utf-8 -*-
+"""
+定时抓取 + 微信推送（GitHub Actions 版）
+
+设计目标之一：**仓库设为 public 也不泄漏任何身份信息**。
+  - 目标 UID 与显示名全部放在仓库 Secrets（TARGETS），代码里没有任何硬编码。
+  - 去重基线 state.json 存的是动态 ID 的加盐摘要（不是原文），既反推不出
+    UID，也反推不出是哪条动态 —— 拿 ID 去 bilibili.com/opus/<id> 也拼不出来。
+  - 日志不打印 UP 名字、不打印动态正文，只打序号和字数。
+  - 所有 Cookie / token 只在 Secrets。
+
+数据源：x/polymer/web-dynamic/v1/opus/feed/space
+  免 wbi 签名、免登录可拿到公开动态；带 SESSDATA 才能看到充电专属正文。
+"""
+
+import base64
+import hashlib
+import json
+import os
+import sys
+import time
+import urllib.error
+import urllib.parse
+import urllib.request
+
+OPUS_API = "https://api.bilibili.com/x/polymer/web-dynamic/v1/opus/feed/space"
+WXPUSH_API = "https://wxpusher.zjiecode.com/api/send/message"
+
+UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+STATE_PATH = os.path.join(HERE, "state.json")
+SEEN_LIMIT = 600
+
+# 加盐哈希：即使有人拿到 state.json 也无法反推 UID / 动态 ID。
+# SALT 本身也是密钥，放在 Secrets.STATE_SALT，不写在公开代码里 —— 否则
+# 拿公开代码里的 salt 去暴力枚举 9 位 UID 就能对上。
+SALT = ""
+
+
+def env(name, default=""):
+    return (os.environ.get(name) or default).strip()
+
+
+def init_salt():
+    """从 Secrets 读盐；缺省时退化成一个不含任何历史指纹的固定串。
+
+    注意：这里的兜底值刻意与任何历史版本用过的盐都不同，避免有人拿旧提交里的
+    哈希反推。公开部署必须配 STATE_SALT。
+    """
+    global SALT
+    SALT = env("STATE_SALT") or "nosalt-v1"
+    if not env("STATE_SALT"):
+        print("[warn] 未配置 STATE_SALT，使用兜底盐")
+    return SALT
+
+
+def key_of(uid):
+    """uid -> 脱敏 key，形如 t_9f2c1a4b7e0d"""
+    h = hashlib.sha256((SALT + ":" + str(uid)).encode("utf-8")).hexdigest()
+    return "t_" + h[:12]
+
+
+def did_of(opus_id):
+    """opus_id -> 脱敏去重标记。state.json 里只存这个，公开也拼不回原动态。"""
+    h = hashlib.sha256((SALT + ":id:" + str(opus_id)).encode("utf-8")).hexdigest()
+    return h[:16]
+
+
+def load_state():
+    if not os.path.exists(STATE_PATH):
+        return {}
+    with open(STATE_PATH, encoding="utf-8-sig") as f:
+        try:
+            return json.load(f)
+        except Exception:
+            return {}
+
+
+def save_state(st):
+    tmp = STATE_PATH + ".tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump(st, f, ensure_ascii=False, indent=1)
+    os.replace(tmp, STATE_PATH)
+
+
+def build_cookie():
+    bits = []
+    for k, v in (
+        ("SESSDATA", env("SESSDATA")),
+        ("bili_jct", env("BILI_JCT")),
+        ("DedeUserID", env("DEDEUSERID")),
+        ("buvid3", env("BUVID3")),
+    ):
+        if v:
+            bits.append("%s=%s" % (k, v))
+    return "; ".join(bits)
+
+
+def http_get(url, cookie, headers_extra=None):
+    headers = {
+        "User-Agent": UA,
+        "Accept": "application/json, text/plain, */*",
+        "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8",
+        "Referer": "https://space.bilibili.com/",
+        "Origin": "https://space.bilibili.com",
+    }
+    if cookie:
+        headers["Cookie"] = cookie
+    if headers_extra:
+        headers.update(headers_extra)
+    req = urllib.request.Request(url, headers=headers)
+    with urllib.request.urlopen(req, timeout=30) as r:
+        return r.status, r.read().decode("utf-8", "replace")
+
+
+def httpsify(u):
+    if not u:
+        return ""
+    if u.startswith("//"):
+        return "https:" + u
+    if u.startswith("http://"):
+        return "https://" + u[7:]
+    return u
+
+
+def fetch_opus(uid, pages, cookie):
+    out = []
+    offset = ""
+    for p in range(pages):
+        url = "%s?host_mid=%s&page=%d&type=all&offset=%s" % (
+            OPUS_API, uid, p + 1, urllib.parse.quote(offset, safe="")
+        )
+        st, body = http_get(
+            url, cookie,
+            {"Referer": "https://space.bilibili.com/%s/dynamic" % uid},
+        )
+        if st != 200:
+            raise RuntimeError("HTTP %s" % st)
+        j = json.loads(body)
+        if j.get("code") != 0:
+            raise RuntimeError("code=%s %s" % (j.get("code"), j.get("message")))
+        d = j.get("data") or {}
+        for it in (d.get("items") or []):
+            oid = str(it.get("opus_id") or "")
+            if not oid:
+                continue
+            text = str(it.get("content") or "").strip()
+            badge = it.get("badge")
+            badge_text = str(badge.get("text") or "") if isinstance(badge, dict) else str(badge or "")
+            cover = httpsify((it.get("cover") or {}).get("url") or "")
+            out.append({
+                "id": oid,
+                "text": text,
+                "cover": cover,
+                "url": httpsify(it.get("jump_url") or "") or "https://t.bilibili.com/" + oid,
+                "likes": str((it.get("stat") or {}).get("like") or ""),
+                "exclusive": ("充电专属" in badge_text) or ("充电专属" in text),
+                "locked": ("加入即可解锁" in text) or ("解锁观看" in text),
+            })
+        offset = d.get("offset") or ""
+        if not d.get("has_more") or not offset:
+            break
+        time.sleep(1.2)
+    out.sort(key=lambda x: int(x["id"]), reverse=True)
+    return out
+
+
+def esc(s):
+    return (str(s or "").replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;"))
+
+
+def build_message(name, items):
+    n_ex = sum(1 for i in items if i["exclusive"])
+    who = name or "UP 主"
+    title = "【B站动态】%s 更新了 %d 条" % (who, len(items))
+    if n_ex:
+        title += "（含 %d 条充电专属）" % n_ex
+
+    html_parts = []
+    plain_parts = []
+    for it in items[:5]:
+        tags = []
+        if it["locked"]:
+            tags.append("🔒 未解锁")
+        elif it["exclusive"]:
+            tags.append("⚡ 充电专属")
+        if it["likes"]:
+            tags.append("👍 " + it["likes"])
+        body = esc(it["text"] or "(无文字内容)").replace("\n", "<br>")
+        if it["locked"]:
+            body = "⚠️ 这条是充电专属，当前账号未解锁正文<br>" + body
+        h = "<hr>"
+        if tags:
+            h += "<p style='color:#ff6699;font-size:12px;margin:0 0 4px'>%s</p>" % " · ".join(tags)
+        h += "<p style='margin:0'>%s</p>" % body
+        if it["cover"]:
+            h += "<p style='margin:6px 0 0'><img src='%s' style='max-width:100%%'></p>" % it["cover"]
+        h += "<p style='margin:6px 0 0'><a href='%s'>查看原文 →</a></p>" % it["url"]
+        html_parts.append(h)
+
+        mark = "🔒" if it["locked"] else ("⚡" if it["exclusive"] else "·")
+        plain_parts.append("%s %s\n  %s" % (mark, (it["text"] or "(无文字)")[:160], it["url"]))
+
+    return title, "".join(html_parts), "\n".join(plain_parts)
+
+
+def push_wxpusher(title, html_):
+    token = env("WXPUSHER_TOKEN")
+    if not token:
+        return False, "WXPUSHER_TOKEN 未配置"
+    uids = [s.strip() for s in env("WXPUSHER_UID").split(",") if s.strip()]
+    body = {
+        "appToken": token,
+        "content": html_,
+        "summary": title[:99],
+        "contentType": 2,
+    }
+    if uids:
+        body["uids"] = uids
+    data = json.dumps(body).encode("utf-8")
+    req = urllib.request.Request(
+        WXPUSH_API, data=data,
+        headers={"Content-Type": "application/json", "User-Agent": UA},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=30) as r:
+        j = json.loads(r.read().decode("utf-8", "replace"))
+    return j.get("code") == 1000, str(j.get("msg") or j)[:200]
+
+
+# ───────────── 与本机版共用的去重基线（防重复推送） ─────────────
+GH_API = "https://api.github.com"
+
+
+def repo_state_url():
+    repo = env("GITHUB_REPOSITORY")
+    if not repo:
+        return ""
+    return "%s/repos/%s/contents/state.json" % (GH_API, repo)
+
+
+def pull_remote_seen(key):
+    """读仓库最新 state.json，返回该 key 的 seen 有序列表（失败返回 None）"""
+    tok = env("GH_PAT")
+    url = repo_state_url()
+    if not tok or not url:
+        return None
+    req = urllib.request.Request(url + "?ref=main")
+    req.add_header("Authorization", "token " + tok)
+    req.add_header("Accept", "application/vnd.github+json")
+    req.add_header("User-Agent", "sync-job")
+    try:
+        with urllib.request.urlopen(req, timeout=20) as r:
+            j = json.loads(r.read().decode("utf-8", "replace"))
+        raw = base64.b64decode(j.get("content") or "").decode("utf-8-sig")
+        st = json.loads(raw) if raw.strip() else {}
+        return [str(x) for x in ((st.get(key) or {}).get("seen") or [])]
+    except Exception as e:
+        print("[同步] 拉取最新基线失败（继续按本地判断）: %s" % e)
+        return None
+
+
+def parse_targets():
+    """TARGETS 格式：uid 或 uid:显示名，逗号分隔。全部来自 Secrets。"""
+    raw = env("TARGETS")
+    targets = []
+    for i, part in enumerate(raw.split(",")):
+        part = part.strip()
+        if not part:
+            continue
+        if ":" in part:
+            uid, name = part.split(":", 1)
+        else:
+            uid, name = part, ""
+        uid = uid.strip()
+        if not uid.isdigit():
+            continue
+        targets.append({
+            "uid": uid,
+            "name": name.strip(),
+            # 日志里只用序号，绝不打印名字
+            "label": "#%d" % (i + 1),
+            "key": key_of(uid),
+        })
+    return targets
+
+
+def run_round(targets, pages, cookie):
+    """跑一轮：抓取 -> 比对 -> 推送 -> 写回 state。返回 (推送次数, 退出码)。"""
+    state = load_state()
+    pushed_total = 0
+    exit_code = 0
+
+    for t in targets:
+        key = t["key"]
+        bucket = state.get(key) or {}
+        seen = list(bucket.get("seen") or [])
+
+        remote = pull_remote_seen(key)
+        if remote:
+            # seen 是"最新在前"的有序去重列表，合并时保序、不排序（存的是摘要）
+            merged0 = list(dict.fromkeys(list(remote) + [str(x) for x in seen]))
+            if len(merged0) != len(seen):
+                print("[同步] 合并基线：%d -> %d 条" % (len(seen), len(merged0)))
+                seen = merged0[:SEEN_LIMIT]
+                bucket["seen"] = seen
+                state[key] = bucket
+
+        try:
+            items = fetch_opus(t["uid"], pages, cookie)
+        except Exception as e:
+            print("[抓取失败] %s: %s" % (t["label"], e))
+            exit_code = 1
+            continue
+
+        if not items:
+            print("[空结果] %s" % t["label"])
+            continue
+
+        if not seen:
+            ids = [did_of(i["id"]) for i in items]
+            n_ex = sum(1 for i in items if i["exclusive"])
+            n_lock = sum(1 for i in items if i["locked"])
+            state[key] = {
+                "seen": ids[:SEEN_LIMIT],
+                "baseline_at": int(time.time()),
+            }
+            print("[基线] %s 记录 %d 条 | %s | 专属 %d 条（未解锁 %d 条）" % (
+                t["label"], len(items),
+                "已登录" if cookie else "未登录", n_ex, n_lock))
+            continue
+
+        seen_set = set(seen)
+        new_items = [i for i in items if did_of(i["id"]) not in seen_set]
+
+        if not new_items:
+            print("[无更新] %s 可见 %d 条 | %s" % (
+                t["label"], len(items), "已登录" if cookie else "未登录"))
+            continue
+
+        # 不打印正文、不打印名字，只打条数与字数
+        print("[发现更新] %s 新增 %d 条（%s 字）" % (
+            t["label"], len(new_items),
+            "/".join(str(len(i["text"])) for i in new_items)))
+
+        title, html_, plain = build_message(t["name"], new_items)
+        try:
+            ok, msg = push_wxpusher(title, html_)
+        except Exception as e:
+            ok, msg = False, "异常 %s" % e
+        print("  渠道 wxpusher -> %s %s" % ("OK" if ok else "FAIL", msg))
+        if ok:
+            pushed_total += 1
+        else:
+            exit_code = 1
+
+        merged = []
+        for x in [did_of(i["id"]) for i in new_items] + seen:
+            if x not in merged:
+                merged.append(x)
+        bucket["seen"] = merged[:SEEN_LIMIT]
+        bucket["last_check"] = int(time.time())
+        state[key] = bucket
+
+    save_state(state)
+    return pushed_total, exit_code
+
+
+def main():
+    init_salt()
+    targets = parse_targets()
+    if not targets:
+        print("TARGETS 未配置（应放在仓库 Secrets 里）")
+        return 0
+
+    pages = max(1, min(5, int(env("PAGES", "2") or 2)))
+    cookie = build_cookie()
+
+    rounds = max(1, min(6, int(env("ROUNDS", "1") or 1)))
+    gap = max(0, min(300, int(env("ROUND_GAP", "30") or 30)))
+
+    total_push = 0
+    rc = 0
+    for i in range(rounds):
+        if i:
+            print("—— 等待 %d 秒后开始第 %d 轮 ——" % (gap, i + 1))
+            time.sleep(gap)
+        print("== 第 %d/%d 轮 ==" % (i + 1, rounds))
+        n, code = run_round(targets, pages, cookie)
+        total_push += n
+        rc = rc or code
+
+    print("完成：推送 %d 次（%d 轮）" % (total_push, rounds))
+    return rc
+
+
+if __name__ == "__main__":
+    sys.exit(main())
