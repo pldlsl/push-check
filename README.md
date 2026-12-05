@@ -56,7 +56,7 @@ card: 200
 
 1. 本仓库只放代码、README 和 `state.json`。
 2. Secrets 需要配：`TARGETS` `SESSDATA` `BILI_JCT` `DEDEUSERID` `BUVID3` `WXPUSHER_TOKEN` `WXPUSHER_UID` `GH_PAT`
-3. 工作流：`.github/workflows/bili-push.yml`
+3. 工作流：`.github/workflows/push.yml`
 4. `TARGETS` 格式（**只在 Secrets 里填**，不要写进 yml）：
 
    ```
