@@ -24,7 +24,18 @@ import urllib.parse
 import urllib.request
 
 OPUS_API = "https://api.bilibili.com/x/polymer/web-dynamic/v1/opus/feed/space"
+FEED_SPACE_API = "https://api.bilibili.com/x/polymer/web-dynamic/v1/feed/space"
+NAV_API = "https://api.bilibili.com/x/web-interface/nav"
 WXPUSH_API = "https://wxpusher.zjiecode.com/api/send/message"
+
+# wbi 签名用的字符重排表（B 站前端硬编码，固定 64 位）
+MIXIN_TAB = [46, 47, 18, 2, 53, 8, 23, 32, 15, 50, 10, 31, 58, 3, 45, 35, 27, 43, 5, 49, 33, 9,
+             42, 19, 29, 28, 14, 39, 12, 38, 41, 13, 37, 48, 7, 16, 24, 55, 40, 61, 26, 17, 0, 1,
+             60, 51, 30, 4, 22, 25, 54, 21, 56, 59, 6, 63, 57, 62, 11, 36, 20, 34, 44, 52]
+FEATURES = ("itemOpusStyle,listOnlyfans,opusBigCover,onlyfansVote,endFooterHidden,"
+            "decorationCard,onlyfansAssetsV2,ugcDelete,onlyfansQaCard")
+
+_MIXIN = {"key": "", "ts": 0.0}
 
 UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
@@ -36,7 +47,7 @@ STATE_PATH = os.path.join(HERE, "state.json")
 SEEN_LIMIT = 600
 FAST_PAGES = 3
 # 数据源版本：每次新增/变更抓取通路都 +1，触发一次静默吸收（只补基线不推送）
-SRC_VER = 2
+SRC_VER = 3
 
 # 加盐哈希：即使有人拿到 state.json 也无法反推 UID / 动态 ID。
 # SALT 本身也是密钥，放在 Secrets.STATE_SALT，不写在公开代码里 —— 否则
@@ -175,6 +186,127 @@ def fetch_opus(uid, pages, cookie):
 FEED_ALL_API = "https://api.bilibili.com/x/polymer/web-dynamic/v1/feed/all"
 
 
+def _get_mixin(cookie):
+    """取 wbi 密钥（img_key + sub_key 按 MIXIN_TAB 重排后取前 32 位），缓存 50 分钟。"""
+    if _MIXIN["key"] and time.time() - _MIXIN["ts"] < 3000:
+        return _MIXIN["key"]
+    try:
+        st, body = http_get(NAV_API, cookie)
+        wi = ((json.loads(body).get("data") or {}).get("wbi_img") or {})
+        img = (wi.get("img_url") or "").rsplit("/", 1)[-1].split(".")[0]
+        sub = (wi.get("sub_url") or "").rsplit("/", 1)[-1].split(".")[0]
+        if len(img + sub) >= 64:
+            _MIXIN["key"] = "".join((img + sub)[i] for i in MIXIN_TAB)[:32]
+            _MIXIN["ts"] = time.time()
+    except Exception as e:
+        print("[wbi] 取 key 失败 %s" % e)
+    return _MIXIN["key"]
+
+
+def sign_params(params, cookie):
+    """wbi 签名：wts + 参数按键名排序（去掉 !'()* ）+ mixin 密钥做 md5 -> w_rid。"""
+    p = dict(params)
+    p["wts"] = int(time.time())
+    clean = []
+    for k, v in sorted(p.items()):
+        s = str(v)
+        for ch in "!'()*":
+            s = s.replace(ch, "")
+        clean.append((k, s))
+    p["w_rid"] = hashlib.md5(
+        (urllib.parse.urlencode(clean) + (_get_mixin(cookie) or "")).encode("utf-8")
+    ).hexdigest()
+    return p
+
+
+def _feed_items_to_models(j):
+    """把 feed 系列（feed/space 与 feed/all 同构）的 items 转成统一模型。"""
+    out = []
+    for it in (j.get("data") or {}).get("items") or []:
+        mods = it.get("modules") or {}
+        author = mods.get("module_author") or {}
+        oid = str(it.get("id_str") or "").strip()
+        if not oid:
+            continue
+        md = mods.get("module_dynamic") or {}
+        major = md.get("major") or {}
+        op = major.get("opus") if isinstance(major.get("opus"), dict) else {}
+        text = str((md.get("desc") or {}).get("text") or "").strip()
+        if not text and op:
+            text = str((op.get("summary") or {}).get("text") or "").strip()
+        cover = ""
+        pics = (op.get("pics") or []) if op else []
+        if pics and isinstance(pics[0], dict):
+            cover = httpsify(pics[0].get("url") or "")
+        basic = it.get("basic") or {}
+        jump = httpsify(basic.get("jump_url") or "") or ("https://www.bilibili.com/opus/" + oid)
+
+        # 视频投稿 / 专栏：空间时间线 opus 通道完全看不到，只有 feed 通路能拿到
+        arch = major.get("archive") if isinstance(major.get("archive"), dict) else {}
+        if arch:
+            cover = cover or httpsify(arch.get("cover") or "")
+            jump = httpsify(arch.get("jump_url") or "") or jump
+            title_v = str(arch.get("title") or "").strip()
+            if not text:
+                text = "【视频】" + title_v
+        art = major.get("article") if isinstance(major.get("article"), dict) else {}
+        if art:
+            covs = art.get("covers") or []
+            if covs and not cover:
+                cover = httpsify(covs[0])
+            jump = httpsify(art.get("jump_url") or "") or jump
+            if not text:
+                text = "【专栏】" + str(art.get("title") or "")
+
+        badge = it.get("badge") or {}
+        badge_text = str(badge.get("text") or "") if isinstance(badge, dict) else ""
+        out.append({
+            "id": oid,
+            "mid": str(author.get("mid") or ""),
+            "text": text,
+            "cover": cover,
+            "url": jump,
+            "likes": "",
+            "exclusive": bool(basic.get("is_only_fans")) or ("充电专属" in badge_text),
+            "locked": ("加入即可解锁" in text) or ("解锁观看" in text),
+            "pub_ts": int(author.get("pub_ts") or 0),
+        })
+    return out
+
+
+def fetch_feedspace(uid, cookie):
+    """空间时间线 feed/space（wbi 签名）—— 含视频投稿等全部类型，且带 pub_ts。
+
+    opus/feed/space 只覆盖图文（DYNAMIC_TYPE_DRAW/OPUS），视频投稿
+    （DYNAMIC_TYPE_AV）完全不在里面；这条通路是视频唯一的入口。
+    feed/space 返回不稳定（偶发 items=0），故重试 3 次。
+    """
+    if not cookie:
+        return []
+    params = {"host_mid": uid, "offset": "", "timezone_offset": -480, "platform": "web",
+              "features": FEATURES, "web_location": 33333}
+    for i in range(3):
+        try:
+            url = "%s?%s" % (FEED_SPACE_API, urllib.parse.urlencode(sign_params(params, cookie)))
+            st, body = http_get(url, cookie)
+            if st != 200:
+                print("[feed/space] http %s" % st)
+                time.sleep(2.0)
+                continue
+            j = json.loads(body)
+            if j.get("code") != 0:
+                print("[feed/space] code=%s msg=%s" % (j.get("code"), j.get("msg")))
+                time.sleep(2.0)
+                continue
+            got = _feed_items_to_models(j)
+            if got:
+                return [x for x in got if x["mid"] in ("", str(uid))]
+        except Exception as e:
+            print("[feed/space] 重试 %d: %s" % (i + 1, e))
+            time.sleep(2.0)
+    return []
+
+
 def fetch_myfeed(uid, pages, cookie):
     """从「关注动态流」筛出目标 UP 的条目 —— 索引比空间时间线快几分钟。
 
@@ -191,66 +323,23 @@ def fetch_myfeed(uid, pages, cookie):
         try:
             st, body = http_get(url, cookie, {"Referer": "https://t.bilibili.com/"})
             if st != 200:
+                print("[快源] http %s" % st)
                 break
             j = json.loads(body)
-        except Exception:
+        except Exception as e:
+            print("[快源] 异常 %s" % e)
             break
         if j.get("code") != 0:
+            print("[快源] code=%s msg=%s" % (j.get("code"), j.get("msg")))
             break
         d = j.get("data") or {}
         items = d.get("items") or []
         if not items:
             break
-        for it in items:
-            mods = it.get("modules") or {}
-            author = mods.get("module_author") or {}
-            if str(author.get("mid")) != str(uid):
-                continue
-            oid = str(it.get("id_str") or "").strip()
-            if not oid:
-                continue
-            md = mods.get("module_dynamic") or {}
-            major = md.get("major") or {}
-            op = major.get("opus") if isinstance(major.get("opus"), dict) else {}
-            text = str((md.get("desc") or {}).get("text") or "").strip()
-            if not text and op:
-                text = str((op.get("summary") or {}).get("text") or "").strip()
-            cover = ""
-            pics = (op.get("pics") or []) if op else []
-            if pics and isinstance(pics[0], dict):
-                cover = httpsify(pics[0].get("url") or "")
-            basic = it.get("basic") or {}
-            jump = httpsify(basic.get("jump_url") or "") or ("https://www.bilibili.com/opus/" + oid)
-
-            # 视频投稿 / 专栏：空间时间线 opus 通道看不到，只有这条通路能拿到
-            arch = major.get("archive") if isinstance(major.get("archive"), dict) else {}
-            if arch:
-                cover = cover or httpsify(arch.get("cover") or "")
-                jump = httpsify(arch.get("jump_url") or "") or jump
-                title_v = str(arch.get("title") or "").strip()
-                if not text:
-                    text = "【视频】" + title_v
-            art = major.get("article") if isinstance(major.get("article"), dict) else {}
-            if art:
-                covs = art.get("covers") or []
-                if covs and not cover:
-                    cover = httpsify(covs[0])
-                jump = httpsify(art.get("jump_url") or "") or jump
-                if not text:
-                    text = "【专栏】" + str(art.get("title") or "")
-
-            badge = it.get("badge") or {}
-            badge_text = str(badge.get("text") or "") if isinstance(badge, dict) else ""
-            out.append({
-                "id": oid,
-                "text": text,
-                "cover": cover,
-                "url": jump,
-                "likes": "",
-                "exclusive": bool(basic.get("is_only_fans")) or ("充电专属" in badge_text),
-                "locked": ("加入即可解锁" in text) or ("解锁观看" in text),
-                "pub_ts": int(author.get("pub_ts") or 0),
-            })
+        for it in _feed_items_to_models(j):
+            if it["mid"] == str(uid):
+                it.pop("mid", None)
+                out.append(it)
         offset = d.get("offset") or ""
         if not d.get("has_more") or not offset:
             break
@@ -258,26 +347,15 @@ def fetch_myfeed(uid, pages, cookie):
     return out
 
 
-def merge_fast(uid, items, cookie, pages):
-    """把关注流里的条目并入空间时间线结果，返回 (新列表, 补充条数)。
-
-    关注流 feed/all 有两点优势：索引几乎实时（空间时间线会滞后几分钟），
-    且含视频投稿（DYNAMIC_TYPE_AV）—— 空间时间线 opus 通道完全看不到视频。
-    同一条动态以空间时间线为准，关注流只补 pub_ts 和缺口条目。
-    """
-    if not cookie:
-        return items, 0
-    try:
-        extra = fetch_myfeed(uid, pages, cookie)
-    except Exception as e:
-        print("[快源失败] %s" % e)
-        return items, 0
-    have = {i["id"]: i for i in items}
+def _absorb(base, extra):
+    """把 extra 并入 base：同 id 只补缺失字段，不同 id 追加。返回补充条数。"""
+    have = {i["id"]: i for i in base}
     add = 0
     for e in extra:
         tgt = have.get(e["id"])
         if tgt is None:
-            items.append(e)
+            e.pop("mid", None)
+            base.append(e)
             have[e["id"]] = e
             add += 1
         else:
@@ -287,11 +365,37 @@ def merge_fast(uid, items, cookie, pages):
                 tgt["text"] = e["text"]
             if not tgt.get("cover") and e.get("cover"):
                 tgt["cover"] = e["cover"]
+            if e.get("url") and not tgt.get("url"):
+                tgt["url"] = e["url"]
             if e.get("exclusive") and not tgt.get("exclusive"):
                 tgt["exclusive"] = True
-    if not add:
+            if e.get("locked"):
+                tgt["locked"] = True
+    if add:
+        base.sort(key=lambda x: int(x["id"]) if str(x["id"]).isdigit() else 0, reverse=True)
+    return add
+
+
+def merge_fast(uid, items, cookie, pages):
+    """把「空间时间线 feed/space」与「关注流 feed/all」并入 opus 结果。
+
+    三条通路互补，缺一条就漏：
+      opus/feed/space  图文覆盖最深（免签名，但滞后几分钟、完全没有视频投稿）
+      feed/space       含视频投稿/转发等全部类型，带 pub_ts（需 wbi 签名）
+      feed/all         索引最快，接近实时（需登录 + 已关注）
+    返回 (新列表, 补充条数)。
+    """
+    if not cookie:
         return items, 0
-    items.sort(key=lambda x: int(x["id"]) if str(x["id"]).isdigit() else 0, reverse=True)
+    add = 0
+    try:
+        add += _absorb(items, fetch_feedspace(uid, cookie))
+    except Exception as e:
+        print("[feed/space 失败] %s" % e)
+    try:
+        add += _absorb(items, fetch_myfeed(uid, pages, cookie))
+    except Exception as e:
+        print("[快源失败] %s" % e)
     return items, add
 
 
