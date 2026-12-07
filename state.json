@@ -3,6 +3,8 @@
   "seen": [
    "e01907e3f826a68c",
    "ba2c11d581f74547",
+   "992785a5debf0059",
+   "bb004858c4636892",
    "06c50af620e9a832",
    "81b3ffb3905b50c0",
    "eac0128145d0e9e3",
@@ -40,14 +42,10 @@
    "09f210720617df25",
    "05429be6e9c062c9",
    "28b66fe720619d1c",
-   "d5973d0ff883f7cd",
-   "30d88c65cfcaddee",
-   "0557935fd9397aee",
-   "8f7bc0e3cdf56da3",
-   "fda80fe96e75f786",
-   "24f13837b4190bbd"
+   "d5973d0ff883f7cd"
   ],
   "baseline_at": 1796372035,
-  "last_check": 1796605560
+  "last_check": 1796606593,
+  "absorbed_all_types": 1796606593
  }
 }
