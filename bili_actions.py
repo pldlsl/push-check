@@ -462,7 +462,14 @@ def push_wxpusher(title, html_):
     return j.get("code") == 1000, str(j.get("msg") or j)[:200]
 
 
-# ───────────── 与本机版共用的去重基线（防重复推送） ─────────────
+# ───────────── 去重基线：仓库 state.json 是唯一权威（防重复推送） ─────────────
+# 关键设计：用 Contents API 的 sha 做「乐观锁」——
+#   1) 只读远端 state.json，把它当作唯一真相（本地 checkout 里的副本可能过期）
+#   2) 推送微信【之前】先把这批 ID 写进远端（抢坑）。写成功才算抢到。
+#   3) 抢坑用 sha 条件写，并发时必有一个 409 失败；失败方重读后会发现 ID 已被占，直接跳过推送。
+# 这样「推了但没记住」不可能再发生，重复推送被从根上堵住。
+# （历史 bug 原因：原来靠 push.yml 里 `git commit && git push` 落地基线，
+#   并发 run 时 git pull --rebase 冲突 → exit 1 → 微信推出去了但基线没落地 → 下一轮再推一遍。）
 GH_API = "https://api.github.com"
 
 
@@ -473,25 +480,110 @@ def repo_state_url():
     return "%s/repos/%s/contents/state.json" % (GH_API, repo)
 
 
-def pull_remote_seen(key):
-    """读仓库最新 state.json，返回该 key 的 seen 有序列表（失败返回 None）"""
+def _state_headers(tok):
+    return {
+        "Authorization": "token " + tok,
+        "Accept": "application/vnd.github+json",
+        "User-Agent": "state-store",
+        "Content-Type": "application/json",
+    }
+
+
+def pull_remote_state():
+    """读远端 state.json，返回 (dict, sha)。失败返回 ({}, None)。"""
     tok = env("GH_PAT")
     url = repo_state_url()
     if not tok or not url:
-        return None
-    req = urllib.request.Request(url + "?ref=main")
-    req.add_header("Authorization", "token " + tok)
-    req.add_header("Accept", "application/vnd.github+json")
-    req.add_header("User-Agent", "sync-job")
+        return {}, None
+    req = urllib.request.Request(url + "?ref=main&_=%d" % int(time.time() * 1000),
+                                 headers=_state_headers(tok))
     try:
         with urllib.request.urlopen(req, timeout=20) as r:
             j = json.loads(r.read().decode("utf-8", "replace"))
         raw = base64.b64decode(j.get("content") or "").decode("utf-8-sig")
         st = json.loads(raw) if raw.strip() else {}
-        return [str(x) for x in ((st.get(key) or {}).get("seen") or [])]
+        return (st if isinstance(st, dict) else {}), j.get("sha")
     except Exception as e:
-        print("[同步] 拉取最新基线失败（继续按本地判断）: %s" % e)
-        return None
+        print("[基线] 读取远端失败: %s" % e)
+        return {}, None
+
+
+def push_remote_state(st, sha):
+    """条件写远端 state.json。返回 (成功?, 新 sha 或 None, 是否 sha 冲突)。"""
+    tok = env("GH_PAT")
+    url = repo_state_url()
+    if not tok or not url:
+        return False, None, False
+    body = {
+        "message": "state %s" % time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+        "content": base64.b64encode(
+            json.dumps(st, ensure_ascii=False, indent=1).encode("utf-8")).decode("ascii"),
+        "branch": "main",
+    }
+    if sha:
+        body["sha"] = sha
+    req = urllib.request.Request(url, data=json.dumps(body).encode("utf-8"),
+                                 method="PUT", headers=_state_headers(tok))
+    try:
+        with urllib.request.urlopen(req, timeout=25) as r:
+            j = json.loads(r.read().decode("utf-8", "replace"))
+        return True, (j.get("content") or {}).get("sha"), False
+    except urllib.error.HTTPError as e:
+        conflict = e.code in (409, 422)
+        print("[基线] 写入失败 HTTP %d%s" % (e.code, "（sha 冲突，将重试）" if conflict else ""))
+        return False, None, conflict
+    except Exception as e:
+        print("[基线] 写入失败: %s" % e)
+        return False, None, False
+
+
+def claim(key, ids):
+    """把 ids 原子地"抢"进远端 seen。
+
+    返回真正抢到的 id 列表（别处已记录的会被过滤掉 → 那些就是重复推送）。
+    远端不可用时退化为全量返回（按本地判定继续，宁可漏也不错杀）。
+    """
+    ids = [str(x) for x in ids]
+    if not ids:
+        return []
+    for attempt in range(3):
+        st, sha = pull_remote_state()
+        if sha is None:
+            return ids
+        bucket = st.get(key) if isinstance(st.get(key), dict) else {}
+        seen = [str(x) for x in (bucket.get("seen") or [])]
+        sset = set(seen)
+        got = [x for x in ids if x not in sset]
+        if not got:
+            return []
+        bucket["seen"] = (got + seen)[:SEEN_LIMIT]
+        bucket["srcver"] = SRC_VER
+        bucket["last_check"] = int(time.time())
+        st[key] = bucket
+        ok, _, conflict = push_remote_state(st, sha)
+        if ok:
+            return got
+        if not conflict:
+            break
+        time.sleep(1.0 + attempt)
+    print("[占坑] 远端写入失败，本轮按本地判定继续")
+    return ids
+
+
+def store_baseline(key, bucket):
+    """把基线整份写回远端（带冲突重试）。"""
+    for attempt in range(3):
+        st, sha = pull_remote_state()
+        if sha is None:
+            return False
+        st[key] = bucket
+        ok, _, conflict = push_remote_state(st, sha)
+        if ok:
+            return True
+        if not conflict:
+            return False
+        time.sleep(1.0 + attempt)
+    return False
 
 
 def parse_targets():
@@ -520,25 +612,26 @@ def parse_targets():
 
 
 def run_round(targets, pages, cookie):
-    """跑一轮：抓取 -> 比对 -> 推送 -> 写回 state。返回 (推送次数, 退出码)。"""
-    state = load_state()
+    """跑一轮：抓取 -> 比对 -> 抢坑 -> 推送。返回 (推送次数, 退出码)。
+
+    远端 state.json 是唯一权威基线；本地 checkout 里那份含 git 快照滞后，
+    所以每轮都重新从 API 拉，不拿它做判断依据（只作远端不可用时的兜底）。
+    """
+    local = load_state()
     pushed_total = 0
     exit_code = 0
 
     for t in targets:
         key = t["key"]
-        bucket = state.get(key) or {}
-        seen = list(bucket.get("seen") or [])
 
-        remote = pull_remote_seen(key)
-        if remote:
-            # seen 是"最新在前"的有序去重列表，合并时保序、不排序（存的是摘要）
-            merged0 = list(dict.fromkeys(list(remote) + [str(x) for x in seen]))
-            if len(merged0) != len(seen):
-                print("[同步] 合并基线：%d -> %d 条" % (len(seen), len(merged0)))
-                seen = merged0[:SEEN_LIMIT]
-                bucket["seen"] = seen
-                state[key] = bucket
+        # ── 基线来源：远端优先 ──
+        rstate, rsha = pull_remote_state()
+        if rsha is not None:
+            bucket = rstate.get(key) if isinstance(rstate.get(key), dict) else {}
+        else:
+            bucket = local.get(key) if isinstance(local.get(key), dict) else {}
+            print("[基线] 远端不可用，暂用本地副本（%d 条）" % len(bucket.get("seen") or []))
+        seen = [str(x) for x in (bucket.get("seen") or [])]
 
         try:
             items = fetch_opus(t["uid"], pages, cookie)
@@ -562,24 +655,25 @@ def run_round(targets, pages, cookie):
         # 布尔标记会让两边基线不一致，下一轮把差值当新动态推出去。
         if seen and bucket.get("srcver") != SRC_VER:
             all_ids = [did_of(i["id"]) for i in items]
-            bucket["seen"] = list(dict.fromkeys(all_ids + seen))[:SEEN_LIMIT]
-            bucket["srcver"] = SRC_VER
-            bucket["absorbed_at"] = int(time.time())
-            bucket["last_check"] = int(time.time())
-            state[key] = bucket
+            nb = dict(bucket)
+            nb["seen"] = list(dict.fromkeys(all_ids + seen))[:SEEN_LIMIT]
+            nb["srcver"] = SRC_VER
+            nb["absorbed_at"] = int(time.time())
+            nb["last_check"] = int(time.time())
+            store_baseline(key, nb)
             print("[吸收] %s 数据源升级到 v%d，静默补基线（可见 %d 条，基线 %d 条）" % (
-                t["label"], SRC_VER, len(items), len(bucket["seen"])))
+                t["label"], SRC_VER, len(items), len(nb["seen"])))
             continue
 
         if not seen:
             ids = [did_of(i["id"]) for i in items]
             n_ex = sum(1 for i in items if i["exclusive"])
             n_lock = sum(1 for i in items if i["locked"])
-            state[key] = {
+            store_baseline(key, {
                 "seen": ids[:SEEN_LIMIT],
                 "baseline_at": int(time.time()),
                 "srcver": SRC_VER,
-            }
+            })
             print("[基线] %s 记录 %d 条 | %s | 专属 %d 条（未解锁 %d 条）" % (
                 t["label"], len(items),
                 "已登录" if cookie else "未登录", n_ex, n_lock))
@@ -592,6 +686,16 @@ def run_round(targets, pages, cookie):
             print("[无更新] %s 可见 %d 条 | %s" % (
                 t["label"], len(items), "已登录" if cookie else "未登录"))
             continue
+
+        # ── 抢坑：先把这批 ID 写进远端，抢到了才推送 ──
+        # 并发的另一个 run（Cloudflare 派发 + cron 兜底可能同时命中）如果先写过，
+        # claim() 会把它们过滤掉 → 这里拿到空列表 → 直接跳过，不会重复推。
+        claimed = claim(key, [did_of(i["id"]) for i in new_items])
+        if not claimed:
+            print("[跳过] %s 这批更新已被其他实例推送，不重复推送" % t["label"])
+            continue
+        got = set(claimed)
+        new_items = [i for i in new_items if did_of(i["id"]) in got]
 
         # 不打印正文、不打印名字，只打条数与字数
         print("[发现更新] %s 新增 %d 条（%s 字）" % (
@@ -608,17 +712,16 @@ def run_round(targets, pages, cookie):
             pushed_total += 1
         else:
             exit_code = 1
+            # 推送失败：把刚抢的坑回滚，下一轮重试（否则会永久漏掉这条）
+            st2, sha2 = pull_remote_state()
+            if sha2 is not None:
+                b2 = st2.get(key) if isinstance(st2.get(key), dict) else {}
+                keep = [x for x in (b2.get("seen") or []) if str(x) not in got]
+                b2["seen"] = keep
+                st2[key] = b2
+                push_remote_state(st2, sha2)
 
-        merged = []
-        for x in [did_of(i["id"]) for i in new_items] + seen:
-            if x not in merged:
-                merged.append(x)
-        bucket["seen"] = merged[:SEEN_LIMIT]
-        bucket["last_check"] = int(time.time())
-        bucket["srcver"] = SRC_VER
-        state[key] = bucket
-
-    save_state(state)
+    save_state(local)
     return pushed_total, exit_code
 
 
