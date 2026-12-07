@@ -1,11 +1,15 @@
 name: check
 
+# 去重基线由 bili_actions.py 直接通过 GitHub Contents API 写入 state.json
+# （带 sha 条件写 = 乐观锁），所以这里不需要 git commit/push 的步骤。
+# 历史教训：原来靠 `git pull --rebase && git push` 落地基线，两个 run 撞车时
+# rebase 冲突 → 步骤 exit 1 → 微信已经推出去了但基线没落地 → 下一轮重复推送。
+
 on:
   schedule:
     # 兜底：Cloudflare 触发器偶发失败时补位。只在北京时间 9:00–24:00 跑（UTC 1-15）。
     # 主节奏由 Cloudflare Worker 派发：
     #   09:00–15:00 每 1 分钟；15:00–24:00 每 5 分钟；00:00–09:00 完全不跑。
-    # public 仓库 Actions 不计分钟数，故这条兜底可以放心跑。
     - cron: "*/30 1-15 * * *"
   workflow_dispatch:
 
@@ -24,7 +28,7 @@ permissions:
 jobs:
   check:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
 
@@ -42,6 +46,8 @@ jobs:
           # public 仓库不计分钟数，故跑 2 轮（间隔 30 秒）→ 9–15 点约 30 秒时效。
           ROUNDS: "2"
           ROUND_GAP: "30"
+          # 写基线用的 PAT（contents:write），同时也是读写 state.json 的凭据。
+          GH_PAT: ${{ secrets.GH_PAT }}
           SESSDATA: ${{ secrets.SESSDATA }}
           BILI_JCT: ${{ secrets.BILI_JCT }}
           DEDEUSERID: ${{ secrets.DEDEUSERID }}
@@ -49,20 +55,3 @@ jobs:
           WXPUSHER_TOKEN: ${{ secrets.WXPUSHER_TOKEN }}
           WXPUSHER_UID: ${{ secrets.WXPUSHER_UID }}
         run: python bili_actions.py
-
-      - name: state
-        if: always()
-        run: |
-          if [ -z "$(git status --porcelain state.json 2>/dev/null)" ]; then
-            echo "no change"
-            exit 0
-          fi
-          git config user.name  "bot"
-          git config user.email "bot@users.noreply.github.com"
-          git add state.json
-          git commit -m "sync $(date -u +%Y-%m-%dT%H:%M:%SZ)"
-          for i in 1 2 3; do
-            git pull --rebase --autostash origin main && git push && exit 0
-            sleep 3
-          done
-          exit 1
