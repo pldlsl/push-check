@@ -34,6 +34,7 @@ UA = (
 HERE = os.path.dirname(os.path.abspath(__file__))
 STATE_PATH = os.path.join(HERE, "state.json")
 SEEN_LIMIT = 600
+FAST_PAGES = 3
 
 # 加盐哈希：即使有人拿到 state.json 也无法反推 UID / 动态 ID。
 # SALT 本身也是密钥，放在 Secrets.STATE_SALT，不写在公开代码里 —— 否则
@@ -167,6 +168,129 @@ def fetch_opus(uid, pages, cookie):
         time.sleep(1.2)
     out.sort(key=lambda x: int(x["id"]), reverse=True)
     return out
+
+
+FEED_ALL_API = "https://api.bilibili.com/x/polymer/web-dynamic/v1/feed/all"
+
+
+def fetch_myfeed(uid, pages, cookie):
+    """从「关注动态流」筛出目标 UP 的条目 —— 索引比空间时间线快几分钟。
+
+    必须带登录 Cookie（否则 code=-101 账号未登录）；免 wbi 签名，
+    实测连打 6 次稳定返回 20 条，且每条都带 pub_ts（真实发布时间）。
+    """
+    if not cookie:
+        return []
+    out = []
+    offset = ""
+    for p in range(pages):
+        url = ("%s?type=all&page=%d&offset=%s&timezone_offset=-480&platform=web"
+               "&web_location=31827" % (FEED_ALL_API, p + 1, urllib.parse.quote(offset, safe="")))
+        try:
+            st, body = http_get(url, cookie, {"Referer": "https://t.bilibili.com/"})
+            if st != 200:
+                break
+            j = json.loads(body)
+        except Exception:
+            break
+        if j.get("code") != 0:
+            break
+        d = j.get("data") or {}
+        items = d.get("items") or []
+        if not items:
+            break
+        for it in items:
+            mods = it.get("modules") or {}
+            author = mods.get("module_author") or {}
+            if str(author.get("mid")) != str(uid):
+                continue
+            oid = str(it.get("id_str") or "").strip()
+            if not oid:
+                continue
+            md = mods.get("module_dynamic") or {}
+            major = md.get("major") or {}
+            op = major.get("opus") if isinstance(major.get("opus"), dict) else {}
+            text = str((md.get("desc") or {}).get("text") or "").strip()
+            if not text and op:
+                text = str((op.get("summary") or {}).get("text") or "").strip()
+            cover = ""
+            pics = (op.get("pics") or []) if op else []
+            if pics and isinstance(pics[0], dict):
+                cover = httpsify(pics[0].get("url") or "")
+            basic = it.get("basic") or {}
+            jump = httpsify(basic.get("jump_url") or "") or ("https://www.bilibili.com/opus/" + oid)
+
+            # 视频投稿 / 专栏：空间时间线 opus 通道看不到，只有这条通路能拿到
+            arch = major.get("archive") if isinstance(major.get("archive"), dict) else {}
+            if arch:
+                cover = cover or httpsify(arch.get("cover") or "")
+                jump = httpsify(arch.get("jump_url") or "") or jump
+                title_v = str(arch.get("title") or "").strip()
+                if not text:
+                    text = "【视频】" + title_v
+            art = major.get("article") if isinstance(major.get("article"), dict) else {}
+            if art:
+                covs = art.get("covers") or []
+                if covs and not cover:
+                    cover = httpsify(covs[0])
+                jump = httpsify(art.get("jump_url") or "") or jump
+                if not text:
+                    text = "【专栏】" + str(art.get("title") or "")
+
+            badge = it.get("badge") or {}
+            badge_text = str(badge.get("text") or "") if isinstance(badge, dict) else ""
+            out.append({
+                "id": oid,
+                "text": text,
+                "cover": cover,
+                "url": jump,
+                "likes": "",
+                "exclusive": bool(basic.get("is_only_fans")) or ("充电专属" in badge_text),
+                "locked": ("加入即可解锁" in text) or ("解锁观看" in text),
+                "pub_ts": int(author.get("pub_ts") or 0),
+            })
+        offset = d.get("offset") or ""
+        if not d.get("has_more") or not offset:
+            break
+        time.sleep(1.0)
+    return out
+
+
+def merge_fast(uid, items, cookie, pages):
+    """把关注流里的条目并入空间时间线结果，返回 (新列表, 补充条数)。
+
+    关注流 feed/all 有两点优势：索引几乎实时（空间时间线会滞后几分钟），
+    且含视频投稿（DYNAMIC_TYPE_AV）—— 空间时间线 opus 通道完全看不到视频。
+    同一条动态以空间时间线为准，关注流只补 pub_ts 和缺口条目。
+    """
+    if not cookie:
+        return items, 0
+    try:
+        extra = fetch_myfeed(uid, pages, cookie)
+    except Exception as e:
+        print("[快源失败] %s" % e)
+        return items, 0
+    have = {i["id"]: i for i in items}
+    add = 0
+    for e in extra:
+        tgt = have.get(e["id"])
+        if tgt is None:
+            items.append(e)
+            have[e["id"]] = e
+            add += 1
+        else:
+            if e.get("pub_ts") and not tgt.get("pub_ts"):
+                tgt["pub_ts"] = e["pub_ts"]
+            if len(e.get("text") or "") > len(tgt.get("text") or ""):
+                tgt["text"] = e["text"]
+            if not tgt.get("cover") and e.get("cover"):
+                tgt["cover"] = e["cover"]
+            if e.get("exclusive") and not tgt.get("exclusive"):
+                tgt["exclusive"] = True
+    if not add:
+        return items, 0
+    items.sort(key=lambda x: int(x["id"]) if str(x["id"]).isdigit() else 0, reverse=True)
+    return items, add
 
 
 def esc(s):
@@ -317,8 +441,23 @@ def run_round(targets, pages, cookie):
             exit_code = 1
             continue
 
+        # 空间时间线索引会滞后几分钟；关注流几乎实时，补并进来
+        items, n_fast = merge_fast(t["uid"], items, cookie, FAST_PAGES)
+        if n_fast:
+            print("[快源] 关注流多出 %d 条" % n_fast)
+
         if not items:
             print("[空结果] %s" % t["label"])
+            continue
+
+        # 新增数据源（视频投稿等）首次接入时，历史条目会一次性涌进来；
+        # 静默吸收一轮，只补基线不推送，避免「一次性刷十几条老动态」。
+        if seen and not bucket.get("absorbed_all_types"):
+            bucket["seen"] = [did_of(i["id"]) for i in items][:SEEN_LIMIT]
+            bucket["absorbed_all_types"] = int(time.time())
+            bucket["last_check"] = int(time.time())
+            state[key] = bucket
+            print("[吸收] %s 新数据源首次接入，静默补基线 %d 条（不推送）" % (t["label"], len(items)))
             continue
 
         if not seen:
