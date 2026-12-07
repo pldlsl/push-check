@@ -35,6 +35,8 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 STATE_PATH = os.path.join(HERE, "state.json")
 SEEN_LIMIT = 600
 FAST_PAGES = 3
+# 数据源版本：每次新增/变更抓取通路都 +1，触发一次静默吸收（只补基线不推送）
+SRC_VER = 2
 
 # 加盐哈希：即使有人拿到 state.json 也无法反推 UID / 动态 ID。
 # SALT 本身也是密钥，放在 Secrets.STATE_SALT，不写在公开代码里 —— 否则
@@ -450,14 +452,19 @@ def run_round(targets, pages, cookie):
             print("[空结果] %s" % t["label"])
             continue
 
-        # 新增数据源（视频投稿等）首次接入时，历史条目会一次性涌进来；
+        # 数据源升级（接入视频投稿等）时，历史条目会一次性涌进来；
         # 静默吸收一轮，只补基线不推送，避免「一次性刷十几条老动态」。
-        if seen and not bucket.get("absorbed_all_types"):
-            bucket["seen"] = [did_of(i["id"]) for i in items][:SEEN_LIMIT]
-            bucket["absorbed_all_types"] = int(time.time())
+        # 用 srcver 而不是布尔值 —— 本机与云端各自吸收时可见条数不同，
+        # 布尔标记会让两边基线不一致，下一轮把差值当新动态推出去。
+        if seen and bucket.get("srcver") != SRC_VER:
+            all_ids = [did_of(i["id"]) for i in items]
+            bucket["seen"] = list(dict.fromkeys(all_ids + seen))[:SEEN_LIMIT]
+            bucket["srcver"] = SRC_VER
+            bucket["absorbed_at"] = int(time.time())
             bucket["last_check"] = int(time.time())
             state[key] = bucket
-            print("[吸收] %s 新数据源首次接入，静默补基线 %d 条（不推送）" % (t["label"], len(items)))
+            print("[吸收] %s 数据源升级到 v%d，静默补基线（可见 %d 条，基线 %d 条）" % (
+                t["label"], SRC_VER, len(items), len(bucket["seen"])))
             continue
 
         if not seen:
@@ -467,6 +474,7 @@ def run_round(targets, pages, cookie):
             state[key] = {
                 "seen": ids[:SEEN_LIMIT],
                 "baseline_at": int(time.time()),
+                "srcver": SRC_VER,
             }
             print("[基线] %s 记录 %d 条 | %s | 专属 %d 条（未解锁 %d 条）" % (
                 t["label"], len(items),
@@ -503,6 +511,7 @@ def run_round(targets, pages, cookie):
                 merged.append(x)
         bucket["seen"] = merged[:SEEN_LIMIT]
         bucket["last_check"] = int(time.time())
+        bucket["srcver"] = SRC_VER
         state[key] = bucket
 
     save_state(state)
